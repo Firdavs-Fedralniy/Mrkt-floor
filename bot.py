@@ -1,9 +1,13 @@
 import asyncio
+from datetime import datetime
 import json
 import os
+import re
 import time
+from zoneinfo import ZoneInfo
+
 from aiogram import Bot, Dispatcher
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 from aiohttp import web
 from dotenv import load_dotenv
@@ -18,6 +22,7 @@ CHATS_FILE = os.path.join(HERE, "chats.json")
 HISTORY_FILE = os.path.join(HERE, "history.json")
 SNAPSHOT_FILE = os.path.join(HERE, "snapshot.json")
 
+TZ = ZoneInfo("Asia/Tashkent")
 TOP_N = 10
 INTERVAL = 3600       # секунд между снимками (1 час)
 MIN_CHANGE = 0.3      # игнорировать изменения меньше 0.3%
@@ -55,6 +60,12 @@ def add_chat(chat_id: int):
     _save(CHATS_FILE, sorted(chats))
 
 
+def remove_chat(chat_id: int):
+    chats = set(_load(CHATS_FILE, []))
+    chats.discard(chat_id)
+    _save(CHATS_FILE, sorted(chats))
+
+
 def get_chats():
     return _load(CHATS_FILE, [])
 
@@ -66,49 +77,93 @@ def record_snapshot(floors: dict):
     cutoff = now - KEEP_DAYS * 86400
     history = [h for h in history if h["ts"] >= cutoff]
     _save(HISTORY_FILE, history)
-    _save(SNAPSHOT_FILE, floors)
+    _save(SNAPSHOT_FILE, {"ts": now, "floors": floors})
+
+
+def load_snapshot():
+    data = _load(SNAPSHOT_FILE, {})
+    # поддержка обоих форматов на случай старого snapshot.json
+    if isinstance(data, dict) and "floors" in data and isinstance(data["floors"], dict):
+        return data.get("ts"), data["floors"]
+    if isinstance(data, dict):
+        return None, data
+    return None, {}
 
 
 def get_baseline(seconds_ago: int):
     history = _load(HISTORY_FILE, [])
     if not history:
-        return {}
+        return None, {}
     target = int(time.time()) - seconds_ago
     best = min(history, key=lambda h: abs(h["ts"] - target))
-    return best.get("floors", {})
+    return best.get("ts"), best.get("floors", {})
+
+
+def parse_period(arg: str | None) -> tuple[int, str]:
+    if not arg:
+        return 3600, "1 ч."
+    raw = arg.strip().lower()
+    m = re.fullmatch(r"(\d+)\s*(h|ч|d|д)", raw)
+    if not m:
+        return 3600, "1 ч."
+    val = int(m.group(1))
+    unit = m.group(2)
+    if unit in ("h", "ч"):
+        val = max(1, min(val, 24 * KEEP_DAYS))
+        return val * 3600, f"{val} ч."
+    val = max(1, min(val, KEEP_DAYS))
+    label = "1 день" if val == 1 else f"{val} дн."
+    return val * 86400, label
 
 
 # ------------- форматирование -------------
-def format_top(floors: dict, title: str = "📊 Текущий floor (топ-10)"):
-    if not floors:
-        return "Данных пока нет."
-    items = sorted(floors.items(), key=lambda x: x[1], reverse=True)[:TOP_N]
-    lines = [f"<b>{title}</b>\n"]
-    for i, (name, price) in enumerate(items, 1):
-        lines.append(f"{i}. <b>{name}</b> — <code>{price:.2f} TON</code>")
-    return "\n".join(lines)
+def _fmt_ts(ts: int | None) -> str:
+    if not ts:
+        return "недавно"
+    return datetime.fromtimestamp(ts, TZ).strftime("%d.%m %H:%M")
 
 
-def format_diff(old_floors: dict, new_floors: dict, title: str):
-    diffs = []
+def format_report(old_ts: int | None, old_floors: dict, new_floors: dict, period_label: str, total_count: int):
+    fell = []
+    rose = []
+
     for name, new_p in new_floors.items():
         old_p = old_floors.get(name)
         if not old_p or old_p <= 0:
             continue
         pct = ((new_p - old_p) / old_p) * 100
-        if abs(pct) >= MIN_CHANGE:
-            diffs.append((abs(pct), pct, name, old_p, new_p))
+        if abs(pct) < MIN_CHANGE:
+            continue
+        item = (abs(pct), pct, name, old_p, new_p)
+        if pct < 0:
+            fell.append(item)
+        else:
+            rose.append(item)
 
-    if not diffs:
-        return None
+    fell.sort(reverse=True)
+    rose.sort(reverse=True)
 
-    diffs.sort(reverse=True)
-    lines = [f"<b>{title}</b>\n"]
-    for _, pct, name, old_p, new_p in diffs[:TOP_N]:
-        arrow = "🟢 ▲" if pct > 0 else "🔴 ▼"
-        lines.append(
-            f"{arrow} <b>{name}</b>: <code>{old_p:.2f}</code> → <code>{new_p:.2f} TON</code> ({pct:+.1f}%)"
-        )
+    header = f"📊 Floor-цены (за {period_label}) с {_fmt_ts(old_ts)} (коллекций в трекинге: {total_count})"
+
+    if not fell and not rose:
+        return f"{header}\n\n📉 Упали (топ {TOP_N}):\n— нет\n\n📈 Выросли (топ {TOP_N}):\n— нет"
+
+    lines = [header]
+
+    lines.append(f"\n📉 Упали (топ {TOP_N}):")
+    if fell:
+        for _, pct, name, old_p, new_p in fell[:TOP_N]:
+            lines.append(f"🔴 {name}: {old_p:.2f} → {new_p:.2f} TON ({pct:+.1f}%)")
+    else:
+        lines.append("— нет")
+
+    lines.append(f"\n📈 Выросли (топ {TOP_N}):")
+    if rose:
+        for _, pct, name, old_p, new_p in rose[:TOP_N]:
+            lines.append(f"🟢 {name}: {old_p:.2f} → {new_p:.2f} TON ({pct:+.1f}%)")
+    else:
+        lines.append("— нет")
+
     return "\n".join(lines)
 
 
@@ -117,41 +172,67 @@ def format_diff(old_floors: dict, new_floors: dict, title: str):
 async def cmd_start(message: Message):
     add_chat(message.chat.id)
     await message.answer(
-        "✅ Подписка на мониторинг floor включена!\n\n"
-        "Команды:\n"
-        "/top — текущий топ-10 самых дорогих коллекций\n"
-        "/1d — изменения за 24 часа\n"
-        "/7d — изменения за 7 дней"
+        "Подписал на ежечасный отчёт: топ-10 упавших и выросших коллекций.\n\n"
+        "/top — изменения за последний час\n"
+        "/1d (или /1д) — изменения за 1 день\n"
+        "/7d (или /7д) — изменения за 7 дней\n"
+        "/top 8h — за произвольный период (часы h/ч или дни d/д)\n"
+        "/collections — какие коллекции отслеживаются\n"
+        "/stop — отписаться"
     )
 
 
-@dp.message(Command("top"))
-async def cmd_top(message: Message):
+@dp.message(Command("stop"))
+async def cmd_stop(message: Message):
+    remove_chat(message.chat.id)
+    await message.answer("Отписал от ежечасных отчётов. Чтобы вернуть — отправь /start.")
+
+
+@dp.message(Command("collections"))
+async def cmd_collections(message: Message):
+    cols = load_collections()
+    if not cols:
+        await message.answer("Список коллекций в collections.txt пуст.")
+        return
+    body = "\n".join(f"{i}. {c}" for i, c in enumerate(cols, 1))
+    await message.answer(f"Отслеживаемые коллекции ({len(cols)}):\n\n{body}")
+
+
+async def _send_period_report(message: Message, seconds_ago: int, period_label: str):
     add_chat(message.chat.id)
-    floors = _load(SNAPSHOT_FILE, {})
-    if not floors:
-        msg = await message.answer("⏳ Собираю свежие данные с маркета...")
-        floors = await mrkt.get_floors(load_collections())
-        if floors:
-            record_snapshot(floors)
+    collections = load_collections()
+    _, current = load_snapshot()
+
+    if not current:
+        msg = await message.answer("⏳ Собираю первый снимок цен с маркета...")
+        fresh = await mrkt.get_floors(collections)
+        if fresh:
+            record_snapshot(fresh)
+            current = fresh
         await msg.delete()
-    await message.answer(format_top(floors), parse_mode="HTML")
+
+    old_ts, old_floors = get_baseline(seconds_ago)
+    if not old_floors:
+        old_ts, old_floors = None, current
+
+    text = format_report(old_ts, old_floors, current, period_label, len(collections))
+    await message.answer(text)
 
 
-@dp.message(Command("1d"))
+@dp.message(Command("top"))
+async def cmd_top(message: Message, command: CommandObject):
+    sec, label = parse_period(command.args)
+    await _send_period_report(message, sec, label)
+
+
+@dp.message(Command("1d", "1д"))
 async def cmd_1d(message: Message):
-    current = _load(SNAPSHOT_FILE, {})
-    old = get_baseline(86400)
-    text = format_diff(old, current, "📈 Изменения за 24 часа")
-    await message.answer(text or "За 24 часа заметных изменений нет (или ещё не накопилась история).", parse_mode="HTML")
+    await _send_period_report(message, 86400, "1 день")
 
 
-@dp.message(Command("7d"))
+@dp.message(Command("7d", "7д"))
 async def cmd_7d(message: Message):
-    current = _load(SNAPSHOT_FILE, {})
-    old = get_baseline(7 * 86400)
-    text = format_diff(old, current, "📈 Изменения за 7 дней")
-    await message.answer(text or "За 7 дней заметных изменений нет (или ещё не накопилась история).", parse_mode="HTML")
+    await _send_period_report(message, 7 * 86400, "7 дней")
 
 
 # ------------- фоновый цикл и веб-заглушка -------------
@@ -160,15 +241,15 @@ async def hourly_loop():
         try:
             collections = load_collections()
             if collections:
-                old_floors = _load(SNAPSHOT_FILE, {})
+                old_ts, old_floors = load_snapshot()
                 new_floors = await mrkt.get_floors(collections)
                 if new_floors:
                     record_snapshot(new_floors)
-                    text = format_diff(old_floors, new_floors, "🔔 Изменения floor за час")
-                    if text:
+                    if old_floors:
+                        text = format_report(old_ts, old_floors, new_floors, "1 ч.", len(collections))
                         for chat_id in get_chats():
                             try:
-                                await bot.send_message(chat_id, text, parse_mode="HTML")
+                                await bot.send_message(chat_id, text)
                             except Exception as e:
                                 print(f"[send {chat_id}] {e}")
         except Exception as e:

@@ -82,7 +82,6 @@ def record_snapshot(floors: dict):
 
 def load_snapshot():
     data = _load(SNAPSHOT_FILE, {})
-    # поддержка обоих форматов на случай старого snapshot.json
     if isinstance(data, dict) and "floors" in data and isinstance(data["floors"], dict):
         return data.get("ts"), data["floors"]
     if isinstance(data, dict):
@@ -173,10 +172,12 @@ async def cmd_start(message: Message):
     add_chat(message.chat.id)
     await message.answer(
         "Подписал на ежечасный отчёт: топ-10 упавших и выросших коллекций.\n\n"
-        "/top — изменения за последний час\n"
+        "/1h (или /1ч) — изменения за 1 час\n"
+        "/6h (или /6ч) — изменения за 6 часов\n"
+        "/12h (или /12ч) — изменения за 12 часов\n"
         "/1d (или /1д) — изменения за 1 день\n"
         "/7d (или /7д) — изменения за 7 дней\n"
-        "/top 8h — за произвольный период (часы h/ч или дни d/д)\n"
+        "/top [период] — отчёт за час или произвольный период (например, /top 8h)\n"
         "/collections — какие коллекции отслеживаются\n"
         "/stop — отписаться"
     )
@@ -223,6 +224,21 @@ async def _send_period_report(message: Message, seconds_ago: int, period_label: 
 async def cmd_top(message: Message, command: CommandObject):
     sec, label = parse_period(command.args)
     await _send_period_report(message, sec, label)
+
+
+@dp.message(Command("1h", "1ч"))
+async def cmd_1h(message: Message):
+    await _send_period_report(message, 3600, "1 ч.")
+
+
+@dp.message(Command("6h", "6ч"))
+async def cmd_6h(message: Message):
+    await _send_period_report(message, 6 * 3600, "6 ч.")
+
+
+@dp.message(Command("12h", "12ч"))
+async def cmd_12h(message: Message):
+    await _send_period_report(message, 12 * 3600, "12 ч.")
 
 
 @dp.message(Command("1d", "1д"))

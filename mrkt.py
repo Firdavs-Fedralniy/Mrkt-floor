@@ -5,10 +5,15 @@ from urllib.parse import unquote
 
 from curl_cffi import AsyncSession
 from dotenv import load_dotenv
+
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client
 from pyrogram.raw.functions.messages import RequestAppWebView
 from pyrogram.raw.types import InputBotAppShortName
-
 load_dotenv()
 
 BASE = "https://api.tgmrkt.io"
